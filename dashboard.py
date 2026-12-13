@@ -4,7 +4,7 @@ Run with:  python -m streamlit run dashboard.py
 """
 
 import sqlite3
-from datetime import date, datetime, timedelta
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -23,7 +23,7 @@ from scipy.stats import norm as sp_norm_dml
 DB_PATH          = Path(r"C:\Users\sid99\AppData\Roaming\Anki2\Pottapatri\collection.anki2")
 DATA_DIR         = Path(__file__).parent / "data"
 EXPERIMENT_START = date(2026, 4, 24)
-EXPERIMENT_DAYS  = 60
+EXPERIMENT_END   = date(2026, 6, 23)
 FIGURES_DIR      = Path(__file__).parent
 ANKI_CAP_MS      = 60_000
 
@@ -78,47 +78,17 @@ def load_revlog() -> pd.DataFrame:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def load_experiment_data() -> tuple[pd.DataFrame, pd.DataFrame]:
-    if CLOUD_MODE:
-        p = DATA_DIR / "experiment_revlog.parquet"
-        if not p.exists() or p.stat().st_size < 100:
-            return pd.DataFrame(), pd.DataFrame()
-        exp = pd.read_parquet(p)
-        if exp.empty:
-            return pd.DataFrame(), pd.DataFrame()
-        exp["date"] = pd.to_datetime(exp["date"]).dt.date
-        return exp[exp["group"] == "treatment"], exp[exp["group"] == "control"]
-
-    try:
-        con = get_connection()
-    except Exception:
+    # The experiment is over and the deck has been deleted, so both local and
+    # cloud mode read the exported file, limited to the experiment window.
+    p = DATA_DIR / "experiment_revlog.parquet"
+    if not p.exists():
         return pd.DataFrame(), pd.DataFrame()
-
-    exp_start_ms = int(datetime.combine(EXPERIMENT_START, datetime.min.time()).timestamp() * 1000)
-    revlog = pd.read_sql(
-        """
-        SELECT r.id, r.cid, r.ease, r.ivl, r.factor, r.time, r.type,
-               CASE WHEN n.tags LIKE '%exp::treatment%' THEN 'treatment' ELSE 'control' END AS grp
-        FROM revlog r
-        JOIN cards c ON r.cid = c.id
-        JOIN notes n ON c.nid = n.id
-        WHERE n.tags LIKE '%exp::%'
-          AND r.id >= ?
-        """,
-        con, params=[exp_start_ms]
-    )
-    con.close()
-
-    if revlog.empty:
+    exp = pd.read_parquet(p)
+    if exp.empty:
         return pd.DataFrame(), pd.DataFrame()
-
-    revlog["ts"]          = pd.to_datetime(revlog["id"], unit="ms")
-    revlog["date"]        = revlog["ts"].dt.date
-    revlog["retained"]    = (revlog["ease"] > 2).astype(int)
-    revlog["ease_factor"] = revlog["factor"] / 1000
-    revlog["capped"]      = (revlog["time"] == ANKI_CAP_MS).astype(int)
-    revlog = revlog.rename(columns={"grp": "group"})
-
-    return revlog[revlog["group"] == "treatment"], revlog[revlog["group"] == "control"]
+    exp["date"] = pd.to_datetime(exp["date"]).dt.date
+    exp = exp[exp["date"] <= EXPERIMENT_END]
+    return exp[exp["group"] == "treatment"], exp[exp["group"] == "control"]
 
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
@@ -127,16 +97,8 @@ with st.sidebar:
     st.caption("Human Japanese Intermediate Shared")
     st.divider()
 
-    days_elapsed   = (date.today() - EXPERIMENT_START).days
-    days_remaining = max(0, EXPERIMENT_DAYS - days_elapsed)
-    pct            = min(1.0, days_elapsed / EXPERIMENT_DAYS)
-
-    st.markdown("**A/B Testing**")
-    st.progress(pct, text=f"Day {days_elapsed} of {EXPERIMENT_DAYS}")
-    c1, c2 = st.columns(2)
-    c1.metric("Elapsed",   f"{days_elapsed}d")
-    c2.metric("Remaining", f"{days_remaining}d")
-    st.caption(f"Started {EXPERIMENT_START.strftime('%b %d, %Y')}")
+    st.markdown("**A/B Test: complete**")
+    st.caption(f"{EXPERIMENT_START.strftime('%b %d')} to {EXPERIMENT_END.strftime('%b %d, %Y')}")
     st.divider()
 
     if CLOUD_MODE:
@@ -258,32 +220,19 @@ tab_ab, tab_findings, tab_data, tab_other = st.tabs([
 # TAB 1 — A/B EXPERIMENT
 # ═════════════════════════════════════════════════════════════════════════════
 with tab_ab:
-    end_date = EXPERIMENT_START + timedelta(days=EXPERIMENT_DAYS)
-    st.progress(pct, text=f"Day {days_elapsed} of {EXPERIMENT_DAYS} — ends {end_date.strftime('%B %d, %Y')}")
-
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Start",     EXPERIMENT_START.strftime("%b %d, %Y"))
-    c2.metric("End",       end_date.strftime("%b %d, %Y"))
-    c3.metric("Treatment", "1,745 cards — read aloud (★)")
-    c4.metric("Control",   "1,745 cards — silent review")
+    c2.metric("End",       EXPERIMENT_END.strftime("%b %d, %Y"))
+    c3.metric("Read aloud (★)", "1,745 notes")
+    c4.metric("Silent",         "1,745 notes")
 
     st.divider()
 
     with st.spinner("Loading experiment data..."):
         treatment_rev, control_rev = load_experiment_data()
 
-    if treatment_rev.empty and control_rev.empty and not CLOUD_MODE:
-        if (DATA_DIR / "experiment_revlog.parquet").exists():
-            st.error("Cannot read database — is Anki open? Close Anki and refresh.")
-
-    no_data = treatment_rev.empty and control_rev.empty
-
-    if no_data:
-        st.info(
-            f"No reviews recorded yet since {EXPERIMENT_START}. "
-            "Results will appear after your first review session.",
-            icon="⏳"
-        )
+    if treatment_rev.empty and control_rev.empty:
+        st.error("Experiment data file is missing or empty.")
     else:
         # ── Top-line metrics ──────────────────────────────────────────────────
         def group_stats(df: pd.DataFrame) -> dict:
@@ -386,12 +335,15 @@ with tab_ab:
             )
             st.plotly_chart(fig_rt, width='stretch')
         else:
-            st.info("Not enough reviews yet to plot distributions.", icon="⏳")
+            st.info("Not enough reviews to plot distributions.")
 
         # ── Significance ──────────────────────────────────────────────────────
         st.divider()
         st.subheader("Significance")
-        st.caption("⚠️ Exploratory only — pre-registered analysis runs at day 60.")
+        st.caption(
+            "These tests treat each review as independent. Clustered by note, "
+            "p = 0.32 for lapses and p = 0.11 for response time. See `audit/REPORT.md`."
+        )
 
         from scipy import stats as scipy_stats
         sig_cols = st.columns(2)
@@ -401,7 +353,7 @@ with tab_ab:
             t_lapses = int((treatment_rev["retained"] == 0).sum())
             c_lapses = int((control_rev["retained"]   == 0).sum())
             if t_lapses + c_lapses == 0:
-                st.info("No lapses yet.", icon="⏳")
+                st.info("No lapses.")
             else:
                 from statsmodels.stats.proportion import proportions_ztest
                 z, p = proportions_ztest(
@@ -411,7 +363,7 @@ with tab_ab:
                 if p < 0.05:
                     st.success("Significant at α=0.05", icon="✅")
                 else:
-                    st.info("Not yet significant", icon="⏳")
+                    st.info("Not significant at α=0.05")
 
         with sig_cols[1]:
             st.markdown("**Response time — Mann-Whitney**")
@@ -423,9 +375,9 @@ with tab_ab:
                 if p_mw < 0.05:
                     st.success("Significant at α=0.05", icon="✅")
                 else:
-                    st.info("Not yet significant", icon="⏳")
+                    st.info("Not significant at α=0.05")
             else:
-                st.info("Need more reviews.", icon="⏳")
+                st.info("Not enough reviews.")
 
 # ═════════════════════════════════════════════════════════════════════════════
 # TAB 2 — FINDINGS
@@ -584,7 +536,7 @@ with tab_other:
         t_rev, c_rev = load_experiment_data()
 
     if t_rev.empty and c_rev.empty:
-        st.info("No experiment data yet. Come back after your first review session.", icon="⏳")
+        st.error("Experiment data file is missing or empty.")
     else:
         t_n      = len(t_rev)
         c_n      = len(c_rev)
@@ -602,7 +554,7 @@ with tab_other:
         )
 
         if t_lapses + c_lapses == 0:
-            st.info("No lapses recorded yet — come back once lapses appear.", icon="⏳")
+            st.info("No lapses recorded.")
         else:
             rng = np.random.default_rng(42)
             draws = 200_000
@@ -659,7 +611,7 @@ with tab_other:
             else:
                 st.info(
                     f"Treatment has a **{prob_t_better:.1%}** chance of being better — "
-                    "no strong signal yet.", icon="⏳"
+                    "no strong signal."
                 )
 
         st.divider()
@@ -667,9 +619,7 @@ with tab_other:
         # ── 2. Sequential Testing ─────────────────────────────────────────────
         st.subheader("2 · Sequential Testing — Planned Checkpoints")
         st.markdown(
-            "Alpha is split across 4 planned looks (Bonferroni). "
-            "A checkpoint fires only when the accumulated review count crosses its threshold. "
-            "Do **not** act on results between checkpoints."
+            "Alpha was split across 4 planned looks (Bonferroni)."
         )
 
         DAILY_EACH   = 56
@@ -686,8 +636,8 @@ with tab_other:
             rows_seq.append({
                 "Day": day,
                 "Reviews needed / group": f"{n_needed:,}",
-                "Current reviews / group": f"{min(t_n, c_n):,}",
-                "Reached": "✅ Yes" if reached else "⏳ Not yet",
+                "Reviews / group": f"{min(t_n, c_n):,}",
+                "Reached": "✅ Yes" if reached else "No",
                 "|z| threshold": f"{z_crit:.2f}",
             })
 
@@ -698,19 +648,13 @@ with tab_other:
         reached_days = [cp for cp in CHECKPOINTS if min(t_n, c_n) >= DAILY_EACH * cp]
 
         if not reached_days:
-            days_to_next = CHECKPOINTS[0]
-            reviews_needed = DAILY_EACH * days_to_next - min(t_n, c_n)
-            st.info(
-                f"First checkpoint at day {days_to_next} — "
-                f"need ~{reviews_needed:,} more reviews per group.",
-                icon="⏳"
-            )
+            st.info("No checkpoint was reached.")
         else:
             latest = max(reached_days)
-            st.markdown(f"**Latest checkpoint reached: Day {latest}**")
+            st.markdown(f"**Final checkpoint reached: Day {latest}**")
 
             if t_lapses + c_lapses == 0:
-                st.info("No lapses recorded yet.", icon="⏳")
+                st.info("No lapses recorded.")
             else:
                 z_stat, p_seq = pzt([t_lapses, c_lapses], [t_n, c_n])
                 z_abs = abs(z_stat)
@@ -727,7 +671,7 @@ with tab_other:
                 else:
                     st.info(
                         f"|z| = {z_abs:.2f} < {z_crit:.2f} — "
-                        "does not cross the boundary yet. Continue the experiment.", icon="⏳"
+                        "does not cross the sequential stopping boundary."
                     )
 
     st.divider()

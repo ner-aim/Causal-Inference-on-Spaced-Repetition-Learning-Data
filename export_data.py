@@ -62,8 +62,15 @@ if len(exp_revlog) > 0:
     exp_revlog["retained"]    = (exp_revlog["ease"] > 2).astype(int)
     exp_revlog["ease_factor"] = exp_revlog["factor"] / 1000
     exp_revlog["capped"]      = (exp_revlog["time"] == ANKI_CAP_MS).astype(int)
-exp_revlog.to_parquet(OUTPUT_DIR / "experiment_revlog.parquet", index=False)
-print(f"{len(exp_revlog):,} experiment rows")
+# The experiment is finished. If cards have since been deleted from Anki, this
+# query returns fewer rows; never replace a fuller export with a smaller one.
+exp_path  = OUTPUT_DIR / "experiment_revlog.parquet"
+prev_rows = len(pd.read_parquet(exp_path)) if exp_path.exists() else 0
+if len(exp_revlog) == 0 or len(exp_revlog) < prev_rows:
+    print(f"kept existing file ({prev_rows:,} rows); database has only {len(exp_revlog):,}")
+else:
+    exp_revlog.to_parquet(exp_path, index=False)
+    print(f"{len(exp_revlog):,} experiment rows")
 
 con.close()
 
